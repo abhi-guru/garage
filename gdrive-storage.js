@@ -292,6 +292,13 @@ var GDriveDB = (function () {
       return !!(_token && _sheetId && Date.now() < exp);
     },
 
+    /** A renewed access token for the same account (GO-34). */
+    setToken(token) {
+      _token = token;
+      localStorage.setItem('gdrive_token',     token);
+      localStorage.setItem('gdrive_token_exp', String(Date.now() + 3500 * 1000));
+    },
+
     clear() {
       ['gdrive_token','gdrive_token_exp','gdrive_sheet_id','gdrive_folder_id','gdrive_email']
         .forEach(function (k) { localStorage.removeItem(k); });
@@ -850,6 +857,7 @@ var OneDriveDB = (function () {
   function _checkExpiry(status) {
     if (status === 401) {
       localStorage.removeItem('onedrive_token');
+      localStorage.removeItem('onedrive_token_exp');   // so the app knows it must renew
       if (typeof window !== 'undefined' && window.dispatchEvent)
         window.dispatchEvent(new CustomEvent('onedrive_token_expired'));
       throw new Error('TOKEN_EXPIRED');
@@ -861,8 +869,32 @@ var OneDriveDB = (function () {
     return { boxes: [], items: [], photos: [], garageZone: [], config: {} };
   }
 
+  // Graph error bodies say why (e.g. the OneDrive itself is not set up yet); keep that detail.
+  async function _why(r) {
+    try { var j = await r.json(); return r.status + (j && j.error ? ' ' + (j.error.code || '') + ': ' + (j.error.message || '') : ''); }
+    catch (e) { return String(r.status); }
+  }
+
+  // Asking for the app folder is what makes OneDrive create it on a first sign-in.
+  async function ensureAppFolder() {
+    // A Microsoft account that has never used OneDrive answers 503 "pending provisioning" (or 404)
+    // while Microsoft creates the drive; that takes a few seconds, so wait and ask again.
+    var r;
+    for (var i = 0; i < 10; i++) {
+      r = await fetch(GRAPH + '/me/drive/special/approot', { headers: hdr() });
+      _checkExpiry(r.status);
+      if (r.ok) return;
+      if (r.status !== 503 && r.status !== 404) break;
+      await new Promise(function (res) { setTimeout(res, db._retryWaitMs); });
+    }
+    if (r.status === 503 || r.status === 404)
+      throw new Error('Microsoft is still setting up your OneDrive. Open onedrive.com once in a browser, then try again.');
+    throw new Error('OneDrive app folder not available: ' + await _why(r));
+  }
+
   async function loadDb() {
     if (_db) return _db;
+    await ensureAppFolder();
     var r = await fetch(GRAPH + APP_PATH + '/garage_db.json:/content', { headers: hdr() });
     if (r.status === 404) { _db = emptyDb(); await saveDb(); return _db; }
     _checkExpiry(r.status);
@@ -882,7 +914,7 @@ var OneDriveDB = (function () {
       { method: 'PUT', headers: jhdr(), body: JSON.stringify(_db) }
     );
     _checkExpiry(r.status);
-    if (!r.ok) throw new Error('OneDrive save failed: ' + r.status);
+    if (!r.ok) throw new Error('OneDrive save failed: ' + await _why(r));
   }
 
   /* ── Photo file helpers ─────────────────────────────────────── */
@@ -915,6 +947,8 @@ var OneDriveDB = (function () {
   /* ── Public surface (mirrors GDriveDB) ──────────────────────── */
   var db = {
 
+    _retryWaitMs: 3000,   // pause between tries while a new OneDrive is being set up
+
     init: async function (token, email) {
       _token = token;
       _email = email;
@@ -934,8 +968,15 @@ var OneDriveDB = (function () {
       return !!(_token && Date.now() < exp);
     },
 
+    /** A renewed access token for the same account (GO-34). */
+    setToken: function (token) {
+      _token = token;
+      localStorage.setItem('onedrive_token',     token);
+      localStorage.setItem('onedrive_token_exp', String(Date.now() + 3500 * 1000));
+    },
+
     clear: function () {
-      ['onedrive_token','onedrive_token_exp','onedrive_email'].forEach(function (k) {
+      ['onedrive_token','onedrive_token_exp','onedrive_email','onedrive_refresh'].forEach(function (k) {
         localStorage.removeItem(k);
       });
       _token = null; _email = null; _db = null;
@@ -947,7 +988,10 @@ var OneDriveDB = (function () {
 
     getAllBoxes: async function () {
       var d = await loadDb();
-      return { boxes: d.boxes };
+      // The dashboard shows "<n> items" per box and sums them, as the other stores provide.
+      var counts = {};
+      d.items.forEach(function (i) { counts[i.box] = (counts[i.box] || 0) + 1; });
+      return { boxes: d.boxes.map(function (b) { return Object.assign({}, b, { itemCount: counts[b.name] || 0 }); }) };
     },
 
     addBox: async function (p) {
