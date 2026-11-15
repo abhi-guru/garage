@@ -27,6 +27,95 @@ var GDriveDB = (function () {
   var _adminEmail  = null;
   var _sheetMeta   = null;   // cached sheet ID → numeric sheetId map
 
+  /* GO-39 — households. A user always has their own garage spreadsheet (_ownSheetId). When they
+     join someone else's household, every read and write goes to that owner's spreadsheet instead
+     (_sheetId), which the owner has shared with them in Google. Only the Sheets permission makes
+     this possible: the app's Drive permission (drive.file) cannot see another person's files, so
+     a member gets boxes and items but not the owner's photos (tested with two accounts,
+     2026-11-14). The membership is remembered per signed-in address, so signing out and in
+     again returns to the same household. */
+  var _ownSheetId  = null;
+  var _household   = null;   // { sheetId, owner, role: 'editor' | 'viewer' } when joined
+  var HH_PREFIX    = 'GARAGE-';
+  var HH_OWNER_ONLY = 'Only the household owner can do that.';
+
+  function _hhKey() { return 'gdrive_household:' + String(_adminEmail || '').toLowerCase(); }
+  function _hhLoad() {
+    try {
+      var h = JSON.parse(localStorage.getItem(_hhKey()) || 'null');
+      return h && h.sheetId ? h : null;
+    } catch (e) { return null; }
+  }
+  function _hhApply(h) {
+    _household = h || null;
+    _sheetId   = h ? h.sheetId : _ownSheetId;
+    _sheetMeta = null;
+    try {
+      if (h) localStorage.setItem(_hhKey(), JSON.stringify(h)); else localStorage.removeItem(_hhKey());
+    } catch (e) {}
+  }
+  function _same(a, b) { return String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase(); }
+
+  /* Read a range of any spreadsheet the user may open; never throws. */
+  async function _valuesOf(sheetId, range) {
+    try {
+      var r = await fetch(SHEETS + '/' + sheetId + '/values/' + encodeURIComponent(range), { headers: auth() });
+      if (r.status === 401) _checkExpiry(401);
+      var d = await r.json().catch(function () { return {}; });
+      return { status: r.status, values: d.values || [], message: d.error && d.error.message || '' };
+    } catch (e) {
+      if (e && e.message === 'TOKEN_EXPIRED') throw e;
+      return { status: 0, values: [], message: String(e && e.message || e) };
+    }
+  }
+
+  /* Members of a household: rows of the Members tab. A garage that never invited anyone has no
+     such tab; Google answers 400 "Unable to parse range", which simply means "no members". */
+  async function _membersOf(sheetId) {
+    var res = await _valuesOf(sheetId, 'Members!A2:D200');
+    res.members = res.values.filter(function (r) { return r[0]; }).map(function (r) {
+      return { email: String(r[0]).trim(), role: r[1] === 'viewer' ? 'viewer' : 'editor', addedAt: r[2] || '' };
+    });
+    return res;
+  }
+
+  async function _ensureMembersTab() {
+    var r = await fetch(SHEETS + '/' + _ownSheetId + ':batchUpdate', {
+      method: 'POST', headers: json(),
+      body: JSON.stringify({ requests: [{ addSheet: { properties: { title: 'Members' } } }] })
+    });
+    _checkExpiry(r.status);
+    if (r.ok) {
+      await fetch(SHEETS + '/' + _ownSheetId + '/values/' + encodeURIComponent('Members!A1') + '?valueInputOption=RAW',
+        { method: 'PUT', headers: json(), body: JSON.stringify({ values: [['email', 'role', 'addedAt']] }) });
+    } else {
+      var d = await r.json().catch(function () { return {}; });
+      if (!/already exists/i.test(d.error && d.error.message || '')) throw new Error(d.error && d.error.message || 'Could not prepare the member list');
+    }
+    _sheetMeta = null;
+  }
+
+  /* The owner's address, written into the spreadsheet so a member's phone can show whose
+     household it is (a member cannot ask Drive who owns the file). */
+  async function _writeOwner() {
+    var rows = await sheetGet('Config!A2:B100');
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i][0] === 'household_owner') {
+        if (rows[i][1] !== _adminEmail) await sheetUpdate('Config!A' + (i + 2), [['household_owner', _adminEmail]]);
+        return;
+      }
+    }
+    await sheetAppend('Config', ['household_owner', _adminEmail]);
+  }
+
+  async function _permissions() {
+    var r = await fetch(DRIVE + '/' + _ownSheetId + '/permissions?fields=permissions(id,emailAddress,role,type)', { headers: auth() });
+    _checkExpiry(r.status);
+    var d = await r.json().catch(function () { return {}; });
+    if (!r.ok) throw new Error(d.error && d.error.message || 'Could not read who the garage is shared with');
+    return d.permissions || [];
+  }
+
   var SHEETS = 'https://sheets.googleapis.com/v4/spreadsheets';
   var DRIVE  = 'https://www.googleapis.com/drive/v3/files';
   var UPLOAD = 'https://www.googleapis.com/upload/drive/v3/files';
@@ -271,6 +360,8 @@ var GDriveDB = (function () {
 
       _folderId = await _findOrCreateFolder();
       _sheetId  = await _findOrCreateSheet(_folderId);
+      _ownSheetId = _sheetId;
+      _household  = null;
 
       /* persist for session restore */
       localStorage.setItem('gdrive_token',     _token);
@@ -278,6 +369,16 @@ var GDriveDB = (function () {
       localStorage.setItem('gdrive_sheet_id',  _sheetId);
       localStorage.setItem('gdrive_folder_id', _folderId);
       localStorage.setItem('gdrive_email',     email || '');
+
+      /* Back into the household this address had joined, if the owner still shares it. */
+      var h = _hhLoad();
+      if (h) {
+        var res = await _membersOf(h.sheetId);
+        var me = res.members.filter(function (m) { return _same(m.email, email); })[0];
+        if (res.status === 200 && me) { h.role = me.role; _hhApply(h); }
+        else if (res.status === 200 || res.status === 403 || res.status === 404 || res.status === 400) _hhApply(null);
+        else _hhApply(h);   // offline or a passing error: keep the membership, the next read will tell
+      }
 
       return { spreadsheetId: _sheetId, folderId: _folderId };
     },
@@ -288,6 +389,9 @@ var GDriveDB = (function () {
       _sheetId  = localStorage.getItem('gdrive_sheet_id') || '';
       _folderId = localStorage.getItem('gdrive_folder_id') || '';
       _adminEmail = localStorage.getItem('gdrive_email') || '';
+      _ownSheetId = _sheetId;
+      _household  = _hhLoad();
+      if (_household) _sheetId = _household.sheetId;
       var exp   = parseInt(localStorage.getItem('gdrive_token_exp') || '0', 10);
       return !!(_token && _sheetId && Date.now() < exp);
     },
@@ -302,14 +406,106 @@ var GDriveDB = (function () {
     clear() {
       ['gdrive_token','gdrive_token_exp','gdrive_sheet_id','gdrive_folder_id','gdrive_email']
         .forEach(function (k) { localStorage.removeItem(k); });
-      _token = _sheetId = _folderId = _adminEmail = null;
+      _token = _sheetId = _folderId = _adminEmail = _ownSheetId = _household = null;
     },
 
     /* ── ACCESS / USERS ────────────────────────────────────────── */
 
-    /** In Drive mode the signed-in user is always admin of their garage. */
+    /** The signed-in user is admin of their own garage; in a household they joined, a member. */
     async checkAccess(email) {
-      return { access: 'admin' };
+      return _household ? { access: 'viewer', household: true, role: _household.role } : { access: 'admin' };
+    },
+
+    /* ── HOUSEHOLD (GO-39) ─────────────────────────────────────── */
+
+    /** Where this user stands: owner (with code and member list) or member (with owner and role). */
+    async householdStatus() {
+      if (_household) return { joined: true, owner: _household.owner || '', role: _household.role };
+      var res = await _membersOf(_ownSheetId);
+      return { joined: false, code: HH_PREFIX + _ownSheetId, members: res.members };
+    },
+
+    /** Owner: share the garage spreadsheet with one Google address and list them as a member. */
+    async inviteMember(params) {
+      if (_household) return { success: false, error: HH_OWNER_ONLY };
+      var email = String(params && params.email || '').trim().toLowerCase();
+      var role  = params && params.role === 'viewer' ? 'viewer' : 'editor';
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return { success: false, error: 'Enter a full email address.' };
+      if (_same(email, _adminEmail)) return { success: false, error: 'That is your own address.' };
+
+      await _ensureMembersTab();
+      var existing = (await _membersOf(_ownSheetId)).members;
+      var limit = params && params.limit;
+      var already = existing.filter(function (m) { return _same(m.email, email); })[0];
+      if (!already && limit != null && existing.length >= limit) {
+        return { success: false, limitReached: true, error: limit > 0
+          ? 'Your household is full. The Family plan covers ' + (limit + 1) + ' people, you included.'
+          : 'Sharing is part of the Family plan.' };
+      }
+
+      /* A second invitation for the same address replaces the first (this is how a role changes). */
+      if (already) await this.removeMember({ email: email });
+
+      var r = await fetch(DRIVE + '/' + _ownSheetId + '/permissions?sendNotificationEmail=false', {
+        method: 'POST', headers: json(),
+        body: JSON.stringify({ type: 'user', role: role === 'viewer' ? 'reader' : 'writer', emailAddress: email })
+      });
+      _checkExpiry(r.status);
+      if (!r.ok) {
+        var d = await r.json().catch(function () { return {}; });
+        var msg = d.error && d.error.message || '';
+        return { success: false, error: /not.*google account|invalid.*email|no google account/i.test(msg) || r.status === 400
+          ? 'Google could not share with that address. Household members need a Google account.'
+          : (msg || 'Google could not share the garage.') };
+      }
+      await sheetAppend('Members', [email, role, new Date().toISOString()]);
+      await _writeOwner();
+      return { success: true, code: HH_PREFIX + _ownSheetId, email: email, role: role };
+    },
+
+    /** Owner: stop sharing with one address and take them off the member list. */
+    async removeMember(params) {
+      if (_household) return { success: false, error: HH_OWNER_ONLY };
+      var email = String(params && params.email || '').trim().toLowerCase();
+      var perms = await _permissions();
+      var perm = perms.filter(function (p) { return p.type === 'user' && p.role !== 'owner' && _same(p.emailAddress, email); })[0];
+      if (perm) {
+        var r = await fetch(DRIVE + '/' + _ownSheetId + '/permissions/' + encodeURIComponent(perm.id), { method: 'DELETE', headers: auth() });
+        _checkExpiry(r.status);
+        if (!r.ok && r.status !== 404) return { success: false, error: 'Google could not stop sharing. Try again.' };
+      }
+      var rows = (await _valuesOf(_ownSheetId, 'Members!A2:A200')).values;
+      for (var i = rows.length - 1; i >= 0; i--) {
+        if (_same(rows[i][0], email)) await sheetDeleteRow('Members', i);
+      }
+      return { success: true };
+    },
+
+    /** Member: switch to the household whose code this is, if its owner has shared it with us. */
+    async joinHousehold(params) {
+      var raw = String(params && params.code || '').trim();
+      var id  = raw.replace(new RegExp('^' + HH_PREFIX, 'i'), '').replace(/\s+/g, '');
+      if (!/^[A-Za-z0-9_-]{20,80}$/.test(id)) return { success: false, error: 'That does not look like a household code.' };
+      if (id === _ownSheetId) return { success: false, error: 'That is the code of your own garage.' };
+
+      var res = await _membersOf(id);
+      if (res.status === 403 || res.status === 404) {
+        return { success: false, error: 'That household has not been shared with ' + _adminEmail + '. Ask its owner to invite this exact address.' };
+      }
+      if (res.status !== 200) return { success: false, error: 'Could not open that household. Check the code and your connection.' };
+      var me = res.members.filter(function (m) { return _same(m.email, _adminEmail); })[0];
+      if (!me) return { success: false, error: 'You are not on that household\'s member list. Ask its owner to invite ' + _adminEmail + '.' };
+
+      var cfg = await _valuesOf(id, 'Config!A2:B100');
+      var ownerRow = cfg.values.filter(function (r) { return r[0] === 'household_owner'; })[0];
+      _hhApply({ sheetId: id, owner: ownerRow ? ownerRow[1] : '', role: me.role });
+      return { success: true, owner: _household.owner, role: _household.role };
+    },
+
+    /** Member: go back to one's own garage. Nothing is deleted on either side. */
+    async leaveHousehold() {
+      _hhApply(null);
+      return { success: true };
     },
 
     /* ── BOXES ─────────────────────────────────────────────────── */
@@ -335,6 +531,7 @@ var GDriveDB = (function () {
     },
 
     async addBox(params) {
+      if (_household) return { success: false, error: HH_OWNER_ONLY };
       var name = params.name || params.box || '';
       await sheetAppend('Boxes', [
         name, params.color || '#f97316', params.location || '',
@@ -344,6 +541,7 @@ var GDriveDB = (function () {
     },
 
     async deleteBox(params) {
+      if (_household) return { success: false, error: HH_OWNER_ONLY };
       var rows = await sheetGet('Boxes!A2:A2000');
       for (var i = 0; i < rows.length; i++) {
         if (rows[i][0] === params.box) {
@@ -355,6 +553,7 @@ var GDriveDB = (function () {
     },
 
     async renameBox(params) {
+      if (_household) return { success: false, error: HH_OWNER_ONLY };
       var oldName = params.box, newName = params.newName;
       var rows = await sheetGet('Boxes!A2:F2000');
       for (var i = 0; i < rows.length; i++) {
@@ -388,6 +587,7 @@ var GDriveDB = (function () {
     },
 
     async setBoxImage(params) {
+      if (_household) return { success: false, error: HH_OWNER_ONLY };
       /* Store cover photo: upload to Drive, save URL in Boxes tab */
       var folderId = await _photoFolder(params.box);
       var blob     = _b64Blob(params.image, params.mimeType || 'image/jpeg');
@@ -436,6 +636,8 @@ var GDriveDB = (function () {
     },
 
     async getBoxImages(params) {
+      /* A member cannot open the owner's picture files, so there is nothing to show. */
+      if (_household) return { images: {} };
       var rows = await sheetGet('Boxes!A2:F2000');
       var images = {};
       await Promise.all(rows.map(async function (r) {
@@ -539,6 +741,7 @@ var GDriveDB = (function () {
     /* ── PHOTOS ─────────────────────────────────────────────────── */
 
     async uploadPhoto(params) {
+      if (_household) return { success: false, error: HH_OWNER_ONLY };
       var folderId = await _photoFolder(params.box);
       var blob  = _b64Blob(params.image || params.base64, params.mimeType || 'image/jpeg');
       var fname = _uid('photo') + '.jpg';
@@ -562,6 +765,7 @@ var GDriveDB = (function () {
     },
 
     async getPhotos(params) {
+      if (_household) return { photos: [], ownerOnly: true };
       var rows = await sheetGet('Photos!A2:G2000');
       var photos = await Promise.all(rows
         .filter(function (r) {
@@ -580,6 +784,7 @@ var GDriveDB = (function () {
     },
 
     async deletePhoto(params) {
+      if (_household) return { success: false, error: HH_OWNER_ONLY };
       var rows = await sheetGet('Photos!A2:F2000');
       for (var i = 0; i < rows.length; i++) {
         if ((params.id && rows[i][0] === params.id) || (params.fileId && rows[i][5] === params.fileId)) {
@@ -699,6 +904,7 @@ var GDriveDB = (function () {
 
     /* ── BOX RECOVERY (backfill boxes missing from Boxes tab) ───── */
     async recoverOrphanBoxes() {
+      if (_household) return { success: true };
       var [boxRows, itemRows] = await Promise.all([
         sheetGet('Boxes!A2:A2000'),
         sheetGet('Items!B2:B2000')
@@ -795,7 +1001,12 @@ var GDriveDB = (function () {
     async revokeAccess()           { return { success: true }; },
     async getUsers()               { return { users: [] }; },
     async requestAccess()          { return { success: true }; },
-    async getMyBoxPerms()          { return { perms: {} }; },
+    /** A member who may edit can edit items in every box; box-level rights are the owner's. */
+    async getMyBoxPerms() {
+      if (!_household || _household.role !== 'editor') return { perms: [] };
+      var rows = await sheetGet('Boxes!A2:A2000');
+      return { perms: rows.filter(function (r) { return r[0]; }).map(function (r) { return { box: r[0] }; }) };
+    },
     async submitAccessRequest()    { return { success: true }; },
     async approveUser()            { return { success: true }; },
     async denyUser()               { return { success: true }; },
@@ -849,6 +1060,39 @@ var OneDriveDB = (function () {
   var GRAPH    = 'https://graph.microsoft.com/v1.0';
   var APP_PATH = '/me/drive/special/approot:/GarageOrganizer';
 
+  /* GO-39 — households on OneDrive. The owner shares the app's own GarageOrganizer folder with a
+     member's Microsoft address; the member's phone then reads and writes the owner's folder
+     instead of its own. Microsoft only allows this when the app has been granted access to all
+     of the user's files (Files.ReadWrite.All) — the app's normal permission reaches nothing but
+     its own folder. The app asks for that wider permission only when someone starts or joins a
+     household, says so on screen first, and still opens only the GarageOrganizer folder. */
+  var _hh        = null;    // { driveId, itemId, owner, role } when working in someone else's garage
+  var _loadedAt  = 0;
+  var OD_PREFIX  = 'GARAGE-OD-';
+  var OD_OWNER_ONLY = 'Only the household owner can do that.';
+  var SHARED_MAX_AGE_MS = 4000;   // a shared garage is re-read at most this long after the last read
+
+  function _same(a, b) { return String(a || '').trim().toLowerCase() === String(b || '').trim().toLowerCase(); }
+  function _hhKey() { return 'onedrive_household:' + String(_email || '').toLowerCase(); }
+  function _hhLoad() {
+    try { var h = JSON.parse(localStorage.getItem(_hhKey()) || 'null'); return h && h.driveId && h.itemId ? h : null; }
+    catch (e) { return null; }
+  }
+  function _hhApply(h) {
+    _hh = h || null; _db = null; _loadedAt = 0;
+    try { if (h) localStorage.setItem(_hhKey(), JSON.stringify(h)); else localStorage.removeItem(_hhKey()); } catch (e) {}
+  }
+  /* Where the garage lives: the user's own app folder, or the owner's shared folder. */
+  function root()     { return _hh ? '/drives/' + _hh.driveId + '/items/' + _hh.itemId + ':' : APP_PATH; }
+  function itemBase() { return _hh ? '/drives/' + _hh.driveId : '/me/drive'; }
+  function _members() { return _db && _db.household && _db.household.members || []; }
+  function _shared()  { return !!_hh || _members().length > 0; }
+  function _norm(d) {
+    d.boxes = d.boxes || []; d.items = d.items || []; d.photos = d.photos || [];
+    d.garageZone = d.garageZone || []; d.config = d.config || {};
+    return d;
+  }
+
   function hdr()  { return { 'Authorization': 'Bearer ' + _token }; }
   function jhdr() { return { 'Authorization': 'Bearer ' + _token, 'Content-Type': 'application/json' }; }
 
@@ -893,34 +1137,43 @@ var OneDriveDB = (function () {
   }
 
   async function loadDb() {
-    if (_db) return _db;
-    await ensureAppFolder();
-    var r = await fetch(GRAPH + APP_PATH + '/garage_db.json:/content', { headers: hdr() });
-    if (r.status === 404) { _db = emptyDb(); await saveDb(); return _db; }
+    /* A garage used by one person is read once. A shared one is re-read every few seconds, so
+       each phone sees what the others changed and writes on top of fresh data. Two people saving
+       within the same few seconds can still overwrite one another; the later save wins. */
+    if (_db && !(_shared() && Date.now() - _loadedAt > SHARED_MAX_AGE_MS)) return _db;
+    if (!_hh) await ensureAppFolder();
+    var r = await fetch(GRAPH + root() + '/garage_db.json:/content', { headers: hdr() });
+    if (r.status === 404 && !_hh) { _db = emptyDb(); _loadedAt = Date.now(); await saveDb(); return _db; }
     _checkExpiry(r.status);
-    if (!r.ok) throw new Error('OneDrive read failed: ' + r.status);
-    _db = await r.json();
-    _db.boxes      = _db.boxes      || [];
-    _db.items      = _db.items      || [];
-    _db.photos     = _db.photos     || [];
-    _db.garageZone = _db.garageZone || [];
-    _db.config     = _db.config     || {};
+    if (_hh && (r.status === 403 || r.status === 404)) {
+      /* The owner stopped sharing: back to one's own garage. */
+      _hhApply(null);
+      return loadDb();
+    }
+    if (!r.ok) {
+      if (_db) return _db;   // a passing network error must not blank a garage already on screen
+      throw new Error('OneDrive read failed: ' + r.status);
+    }
+    _db = _norm(await r.json());
+    _loadedAt = Date.now();
     return _db;
   }
 
   async function saveDb() {
     var r = await fetch(
-      GRAPH + APP_PATH + '/garage_db.json:/content',
+      GRAPH + root() + '/garage_db.json:/content',
       { method: 'PUT', headers: jhdr(), body: JSON.stringify(_db) }
     );
     _checkExpiry(r.status);
+    if (r.status === 403 && _hh) throw new Error('You can look at this household\'s garage but not change it.');
     if (!r.ok) throw new Error('OneDrive save failed: ' + await _why(r));
+    _loadedAt = Date.now();
   }
 
   /* ── Photo file helpers ─────────────────────────────────────── */
   async function uploadFile(b64, mime, folder, fileName) {
     var clean = folder.replace(/[^a-zA-Z0-9_-]/g, '_');
-    var path  = GRAPH + APP_PATH + '/Photos/' + clean + '/' + fileName + ':/content';
+    var path  = GRAPH + root() + '/Photos/' + clean + '/' + fileName + ':/content';
     var raw   = atob(b64.replace(/^data:[^;]+;base64,/, ''));
     var bytes = new Uint8Array(raw.length);
     for (var i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
@@ -936,7 +1189,7 @@ var OneDriveDB = (function () {
 
   async function getDownloadUrl(fileId) {
     var r = await fetch(
-      GRAPH + '/me/drive/items/' + fileId + '?select=@microsoft.graph.downloadUrl',
+      GRAPH + itemBase() + '/items/' + fileId + '?select=@microsoft.graph.downloadUrl',
       { headers: hdr() }
     );
     if (!r.ok) return null;
@@ -956,7 +1209,14 @@ var OneDriveDB = (function () {
       localStorage.setItem('onedrive_token',     token);
       localStorage.setItem('onedrive_token_exp', String(Date.now() + 3500 * 1000));
       localStorage.setItem('onedrive_email',     email || '');
+      _hh = _hhLoad(); _loadedAt = 0;
       await loadDb();
+      /* Still a member? The owner may have removed this address since last time. */
+      if (_hh) {
+        var me = _members().filter(function (m) { return _same(m.email, email); })[0];
+        if (me) { _hh.role = me.role; _hhApply(_hh); } else { _hhApply(null); }
+        await loadDb();
+      }
       return { success: true };
     },
 
@@ -964,7 +1224,8 @@ var OneDriveDB = (function () {
       _token = localStorage.getItem('onedrive_token') || '';
       var exp = parseInt(localStorage.getItem('onedrive_token_exp') || '0', 10);
       _email = localStorage.getItem('onedrive_email') || '';
-      _db = null;
+      _db = null; _loadedAt = 0;
+      _hh = _hhLoad();
       return !!(_token && Date.now() < exp);
     },
 
@@ -979,10 +1240,107 @@ var OneDriveDB = (function () {
       ['onedrive_token','onedrive_token_exp','onedrive_email','onedrive_refresh'].forEach(function (k) {
         localStorage.removeItem(k);
       });
-      _token = null; _email = null; _db = null;
+      _token = null; _email = null; _db = null; _hh = null; _loadedAt = 0;
     },
 
-    checkAccess: async function () { return { access: 'admin' }; },
+    checkAccess: async function () {
+      return _hh ? { access: 'viewer', household: true, role: _hh.role } : { access: 'admin' };
+    },
+
+    /* ── Household (GO-39) ─────────────────────────────────────── */
+
+    householdStatus: async function () {
+      if (_hh) return { joined: true, owner: _hh.owner || '', role: _hh.role };
+      var d = await loadDb(), code = '';
+      try {
+        var r = await fetch(GRAPH + APP_PATH + '?select=id,parentReference', { headers: hdr() });
+        _checkExpiry(r.status);
+        if (r.ok) { var f = await r.json(); code = OD_PREFIX + f.parentReference.driveId + ':' + f.id; }
+      } catch (e) { if (e && e.message === 'TOKEN_EXPIRED') throw e; }
+      return { joined: false, code: code, members: _members().map(function (m) { return { email: m.email, role: m.role, addedAt: m.addedAt }; }) };
+    },
+
+    /** Owner: share the GarageOrganizer folder with one Microsoft address. Needs the wider permission. */
+    inviteMember: async function (p) {
+      if (_hh) return { success: false, error: OD_OWNER_ONLY };
+      var email = String(p && p.email || '').trim().toLowerCase();
+      var role  = p && p.role === 'viewer' ? 'viewer' : 'editor';
+      if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return { success: false, error: 'Enter a full email address.' };
+      if (_same(email, _email)) return { success: false, error: 'That is your own address.' };
+      var d = await loadDb();
+      var existing = _members(), already = existing.filter(function (m) { return _same(m.email, email); })[0];
+      if (!already && p && p.limit != null && existing.length >= p.limit) {
+        return { success: false, limitReached: true, error: p.limit > 0
+          ? 'Your household is full. The Family plan covers ' + (p.limit + 1) + ' people, you included.'
+          : 'Sharing is part of the Family plan.' };
+      }
+      var fr = await fetch(GRAPH + APP_PATH + '?select=id,parentReference', { headers: hdr() });
+      _checkExpiry(fr.status);
+      if (!fr.ok) return { success: false, error: 'Could not find the garage folder in OneDrive.' };
+      var folder = await fr.json();
+      if (already) await db.removeMember({ email: email });
+
+      var r = await fetch(GRAPH + '/me/drive/items/' + folder.id + '/invite', {
+        method: 'POST', headers: jhdr(),
+        body: JSON.stringify({ recipients: [{ email: email }], roles: [role === 'viewer' ? 'read' : 'write'],
+                               requireSignIn: true, sendInvitation: false })
+      });
+      _checkExpiry(r.status);
+      if (r.status === 403) return { success: false, needsAccess: true, error: 'Microsoft did not allow sharing. Household sharing needs the wider OneDrive permission.' };
+      if (!r.ok) return { success: false, error: 'Microsoft could not share with that address. Household members need a Microsoft account.' };
+      var out = await r.json().catch(function () { return {}; });
+      var perm = out.value && out.value[0] || {};
+      d = await loadDb();
+      d.household = d.household || { owner: _email, members: [] };
+      d.household.owner = _email;
+      d.household.members = (d.household.members || []).filter(function (m) { return !_same(m.email, email); });
+      d.household.members.push({ email: email, role: role, permId: perm.id || '', addedAt: new Date().toISOString() });
+      await saveDb();
+      return { success: true, code: OD_PREFIX + folder.parentReference.driveId + ':' + folder.id, email: email, role: role };
+    },
+
+    removeMember: async function (p) {
+      if (_hh) return { success: false, error: OD_OWNER_ONLY };
+      var email = String(p && p.email || '').trim().toLowerCase();
+      var d = await loadDb();
+      var m = _members().filter(function (x) { return _same(x.email, email); })[0];
+      if (m && m.permId) {
+        var fr = await fetch(GRAPH + APP_PATH + '?select=id', { headers: hdr() });
+        _checkExpiry(fr.status);
+        var folder = fr.ok ? await fr.json() : null;
+        if (folder) {
+          var r = await fetch(GRAPH + '/me/drive/items/' + folder.id + '/permissions/' + encodeURIComponent(m.permId), { method: 'DELETE', headers: hdr() });
+          _checkExpiry(r.status);
+          if (!r.ok && r.status !== 404) return { success: false, error: 'Microsoft could not stop sharing. Try again.' };
+        }
+      }
+      if (d.household) d.household.members = (d.household.members || []).filter(function (x) { return !_same(x.email, email); });
+      await saveDb();
+      return { success: true };
+    },
+
+    /** Member: switch to the household whose code this is. Needs the wider permission. */
+    joinHousehold: async function (p) {
+      var raw = String(p && p.code || '').trim().replace(/\s+/g, '');
+      var m = new RegExp('^(?:' + OD_PREFIX + ')?([A-Za-z0-9!_-]{6,80}):([A-Za-z0-9!_.-]{6,120})$', 'i').exec(raw);
+      if (!m) return { success: false, error: 'That does not look like a OneDrive household code.' };
+      var r = await fetch(GRAPH + '/drives/' + m[1] + '/items/' + m[2] + ':/garage_db.json:/content', { headers: hdr() });
+      _checkExpiry(r.status);
+      if (r.status === 403 || r.status === 404) {
+        return { success: false, notShared: true, error: 'That household has not been shared with ' + _email + ', or the app does not have the wider OneDrive permission yet.' };
+      }
+      if (!r.ok) return { success: false, error: 'Could not open that household. Check the code and your connection.' };
+      var their = _norm(await r.json());
+      var list = their.household && their.household.members || [];
+      if (_same(their.household && their.household.owner, _email)) return { success: false, error: 'That is the code of your own garage.' };
+      var me = list.filter(function (x) { return _same(x.email, _email); })[0];
+      if (!me) return { success: false, error: 'You are not on that household\'s member list. Ask its owner to invite ' + _email + '.' };
+      _hhApply({ driveId: m[1], itemId: m[2], owner: their.household.owner || '', role: me.role });
+      _db = their; _loadedAt = Date.now();
+      return { success: true, owner: _hh.owner, role: _hh.role };
+    },
+
+    leaveHousehold: async function () { _hhApply(null); return { success: true }; },
 
     /* ── Boxes ─────────────────────────────────────────────────── */
 
@@ -995,6 +1353,7 @@ var OneDriveDB = (function () {
     },
 
     addBox: async function (p) {
+      if (_hh) return { success: false, error: OD_OWNER_ONLY };
       var d = await loadDb();
       var name = (p.name || '').trim();
       if (!name) return { success: false, error: 'Box name required' };
@@ -1007,6 +1366,7 @@ var OneDriveDB = (function () {
     },
 
     deleteBox: async function (p) {
+      if (_hh) return { success: false, error: OD_OWNER_ONLY };
       var d = await loadDb();
       var name = p.name || p.box || '';
       d.boxes      = d.boxes.filter(function (b) { return b.name !== name; });
@@ -1017,6 +1377,7 @@ var OneDriveDB = (function () {
     },
 
     renameBox: async function (p) {
+      if (_hh) return { success: false, error: OD_OWNER_ONLY };
       var d = await loadDb();
       var oldName = p.oldName || p.name || '';
       var newName = (p.newName || '').trim();
@@ -1178,7 +1539,7 @@ var OneDriveDB = (function () {
       var d = await loadDb();
       var ph = d.photos.find(function (x) { return x.id === p.id || x.fileId === p.fileId; });
       if (ph && ph.fileId) {
-        fetch(GRAPH + '/me/drive/items/' + ph.fileId, { method: 'DELETE', headers: hdr() }).catch(function(){});
+        fetch(GRAPH + itemBase() + '/items/' + ph.fileId, { method: 'DELETE', headers: hdr() }).catch(function(){});
       }
       d.photos = d.photos.filter(function (x) { return x !== ph; });
       await saveDb();
@@ -1258,7 +1619,11 @@ var OneDriveDB = (function () {
     getApprovedUsers:    async function () { return { users: [] }; },
     requestAccess:       async function () { return { success: true }; },
     submitAccessRequest: async function () { return { success: true }; },
-    getMyBoxPerms:       async function () { return { perms: [] }; },
+    getMyBoxPerms:       async function () {
+      if (!_hh || _hh.role !== 'editor') return { perms: [] };
+      var d = await loadDb();
+      return { perms: d.boxes.map(function (b) { return { box: b.name }; }) };
+    },
     getUserBoxPerms:     async function () { return { perms: [] }; },
     approveUser:         async function () { return { success: true }; },
     denyUser:            async function () { return { success: true }; },
